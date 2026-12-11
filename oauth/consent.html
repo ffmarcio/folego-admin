@@ -1,0 +1,166 @@
+<!doctype html>
+<!--
+  Folegando · tela de consentimento do OAuth (conector MCP, teste pessoal).
+  O Supabase Auth manda para <Site URL>/oauth/consent?authorization_id=…; esta página entra na conta (se
+  preciso), mostra quem pede acesso e devolve a resposta ao Supabase, que redireciona para o cliente.
+  Site URL do projeto: https://treinador.folegando.com.br (a mesa). scripts/publicar-admin.js copia esta página
+  para dist-admin/oauth/consent.html; o GitHub Pages serve /oauth/consent a partir dela.
+  A sessão fica numa chave própria (storageKey), separada da sessão da mesa na mesma origem.
+  Fica fora de supabase/functions/mcp para não subir junto com a função.
+  A chave abaixo é a publicável (sb_publishable_…), a mesma do site e do app: não é segredo.
+-->
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Autorizar acesso · Folegando</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;600&family=Barlow+Condensed:wght@900&display=swap" rel="stylesheet">
+<style>
+  :root { --preto:#000; --grafite:#1c1c1e; --linha:#38383a; --branco:#fff; --t2:#e5e5ea; --t3:#aeaeb2; --ar:#9fe7dc; --brasa:#ff5a36; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--preto); color: var(--branco); font: 400 16px/1.45 "Barlow", system-ui, sans-serif; display: flex; justify-content: center; padding: 32px 16px; }
+  main { width: 100%; max-width: 420px; }
+  .marca { font: 900 28px/1 "Barlow Condensed", "Arial Narrow", sans-serif; margin-bottom: 28px; }
+  .marca span { color: var(--brasa); }
+  h1 { font: 900 30px/1.05 "Barlow Condensed", "Arial Narrow", sans-serif; text-transform: uppercase; margin: 0 0 12px; }
+  p { color: var(--t2); margin: 0 0 14px; }
+  .cartao { background: var(--grafite); border: 1px solid var(--linha); border-radius: 16px; padding: 16px; margin: 16px 0; }
+  .cartao ul { margin: 6px 0 0; padding-left: 20px; color: var(--t2); }
+  .pequeno { font-size: 14px; color: var(--t3); }
+  label { display: block; font-weight: 600; margin: 12px 0 6px; }
+  input { width: 100%; padding: 12px 14px; border-radius: 12px; border: 1px solid #6b6b70; background: #000; color: var(--branco); font: inherit; }
+  button { width: 100%; padding: 14px; border-radius: 14px; border: 0; font: 600 16px "Barlow", system-ui, sans-serif; cursor: pointer; margin-top: 12px; }
+  .primario { background: var(--brasa); color: #000; }
+  .secundario { background: transparent; color: var(--branco); border: 1px solid #6b6b70; }
+  button:disabled { opacity: .5; cursor: default; }
+  .erro { color: var(--brasa); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <div class="marca">folegando<span>.</span></div>
+
+  <section id="carregando"><p>Abrindo…</p></section>
+
+  <section id="entrar" hidden>
+    <h1>Entre na sua conta</h1>
+    <p>Para autorizar o acesso, entre na conta do Folegando.</p>
+    <form id="form-entrar">
+      <label for="email">E-mail</label>
+      <input id="email" type="email" autocomplete="email" required>
+      <label for="senha">Senha</label>
+      <input id="senha" type="password" autocomplete="current-password" required>
+      <button class="primario" type="submit">Entrar</button>
+    </form>
+    <button class="secundario" id="google" type="button">Entrar com Google</button>
+    <p class="erro" id="erro-entrar" role="alert"></p>
+  </section>
+
+  <section id="consentir" hidden>
+    <h1>Autorizar acesso</h1>
+    <p><strong id="cliente"></strong> quer ler os seus dados do Folegando.</p>
+    <div class="cartao">
+      <strong>O que ele poderá ver</strong>
+      <ul>
+        <li>Seus treinos: data, esporte, duração, séries e placar</li>
+        <li>Sua frequência por semana</li>
+        <li>Seus recordes</li>
+      </ul>
+      <p class="pequeno" style="margin:10px 0 0">Só leitura: nada é criado, mudado ou apagado. Treinos dos colegas de turma não entram.</p>
+    </div>
+    <p class="pequeno">Conta: <span id="conta"></span><br>Volta para: <span id="destino"></span></p>
+    <p class="pequeno">Só autorize se foi você quem pediu a conexão agora. Para desfazer, remova o conector no assistente.</p>
+    <button class="primario" id="autorizar" type="button">Autorizar</button>
+    <button class="secundario" id="recusar" type="button">Recusar</button>
+    <button class="secundario" id="outra-conta" type="button">Usar outra conta</button>
+    <p class="erro" id="erro-consentir" role="alert"></p>
+  </section>
+
+  <section id="falha" hidden>
+    <h1>Não deu certo</h1>
+    <p id="motivo"></p>
+    <p class="pequeno">Volte ao assistente e comece a conexão de novo.</p>
+  </section>
+</main>
+
+<script type="module">
+  import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.0/+esm';
+
+  const URL_PROJETO = 'https://msgnqivmktcihwrbqkdq.supabase.co';
+  const CHAVE_PUBLICA = 'sb_publishable_rZP3jnXPC6heVuQ-n99xkA_PDH2EkWT';
+  const supabase = createClient(URL_PROJETO, CHAVE_PUBLICA, {
+    auth: { flowType: 'pkce', detectSessionInUrl: true, persistSession: true, storageKey: 'folegando-oauth-consentimento' },
+  });
+
+  const params = new URLSearchParams(location.search);
+  const authorizationId = params.get('authorization_id');
+  const $ = (id) => document.getElementById(id);
+
+  function mostrar(id) {
+    for (const s of ['carregando', 'entrar', 'consentir', 'falha']) $(s).hidden = s !== id;
+  }
+  function falhar(motivo) {
+    $('motivo').textContent = motivo;
+    mostrar('falha');
+  }
+
+  async function abrir() {
+    if (!authorizationId) return falhar('Este endereço não veio de um pedido de autorização.');
+    const { data: sessao } = await supabase.auth.getSession();
+    if (!sessao.session) return mostrar('entrar');
+
+    const { data, error } = await supabase.auth.oauth.getAuthorizationDetails(authorizationId);
+    if (error) return falhar('O pedido expirou ou já foi usado.');
+    if (!('authorization_id' in data)) return location.assign(data.redirect_url);
+
+    $('cliente').textContent = data.client?.name || 'Um aplicativo';
+    $('conta').textContent = data.user?.email ?? '';
+    try {
+      $('destino').textContent = new URL(data.redirect_uri).host;
+    } catch {
+      $('destino').textContent = data.redirect_uri ?? '';
+    }
+    mostrar('consentir');
+  }
+
+  async function responder(aprovar) {
+    $('autorizar').disabled = $('recusar').disabled = true;
+    const opcoes = { skipBrowserRedirect: true };
+    const { data, error } = aprovar
+      ? await supabase.auth.oauth.approveAuthorization(authorizationId, opcoes)
+      : await supabase.auth.oauth.denyAuthorization(authorizationId, opcoes);
+    if (error || !data?.redirect_url) {
+      $('erro-consentir').textContent = 'Não deu para concluir. Volte ao assistente e tente de novo.';
+      $('autorizar').disabled = $('recusar').disabled = false;
+      return;
+    }
+    location.assign(data.redirect_url);
+  }
+
+  $('form-entrar').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('erro-entrar').textContent = '';
+    const { error } = await supabase.auth.signInWithPassword({ email: $('email').value.trim(), password: $('senha').value });
+    if (error) {
+      $('erro-entrar').textContent = 'E-mail ou senha não conferem.';
+      return;
+    }
+    abrir();
+  });
+  $('google').addEventListener('click', () => {
+    supabase.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: location.href } });
+  });
+  $('outra-conta').addEventListener('click', async () => {
+    await supabase.auth.signOut({ scope: 'local' });
+    mostrar('entrar');
+  });
+  $('autorizar').addEventListener('click', () => responder(true));
+  $('recusar').addEventListener('click', () => responder(false));
+
+  abrir().catch(() => falhar('Não deu para abrir o pedido agora.'));
+</script>
+</body>
+</html>
